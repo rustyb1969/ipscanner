@@ -59,11 +59,11 @@ func TestNewScannerValidation(t *testing.T) {
 		t.Fatal("expected error when per-host interval is negative")
 	}
 	if _, err := NewScanner(ScannerOptions{
-		Ports:       []int{80},
-		Timeout:     time.Second,
-		Concurrency: 1,
+		Ports:        []int{80},
+		Timeout:      time.Second,
+		Concurrency:  1,
 		MaxTotalJobs: -1,
-		Logger:      logger,
+		Logger:       logger,
 	}); err == nil {
 		t.Fatal("expected error when max total jobs is negative")
 	}
@@ -107,11 +107,11 @@ func TestScanTargetsMaxJobsValidation(t *testing.T) {
 	}()
 
 	scanner, err := NewScanner(ScannerOptions{
-		Ports:       []int{22, 80},
-		Timeout:     time.Second,
-		Concurrency: 2,
+		Ports:        []int{22, 80},
+		Timeout:      time.Second,
+		Concurrency:  2,
 		MaxTotalJobs: 1,
-		Logger:      logger,
+		Logger:       logger,
 	})
 	if err != nil {
 		t.Fatalf("failed to create scanner: %v", err)
