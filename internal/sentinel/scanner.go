@@ -19,40 +19,70 @@ type ScanResult struct {
 	Error  string
 }
 
-// Scanner holds scan settings and dependencies for concurrent probing.
-type Scanner struct {
-	Ports       []int
-	Timeout     time.Duration
-	Concurrency int
-	Logger      *ProbeLogger
-}
-
 // scanJob describes one target and port probing task.
 type scanJob struct {
 	target string
 	port   int
 }
 
-// NewScanner validates settings and constructs a Scanner.
-func NewScanner(ports []int, timeout time.Duration, concurrency int, logger *ProbeLogger) (*Scanner, error) {
-	if len(ports) == 0 {
+// ScannerOptions defines configurable behavior for concurrent probe execution.
+type ScannerOptions struct {
+	Ports           []int
+	Timeout         time.Duration
+	Concurrency     int
+	Retries         int
+	PerHostInterval time.Duration
+	MaxTotalJobs    int
+	Logger          *ProbeLogger
+}
+
+// Scanner holds scan settings and dependencies for concurrent probing.
+type Scanner struct {
+	Ports           []int
+	Timeout         time.Duration
+	Concurrency     int
+	Retries         int
+	PerHostInterval time.Duration
+	MaxTotalJobs    int
+	Logger          *ProbeLogger
+
+	hostRateMu   sync.Mutex
+	hostNextSlot map[string]time.Time
+}
+
+// NewScanner validates settings and constructs a Scanner from options.
+func NewScanner(options ScannerOptions) (*Scanner, error) {
+	if len(options.Ports) == 0 {
 		return nil, errors.New("at least one port is required")
 	}
-	if timeout <= 0 {
+	if options.Timeout <= 0 {
 		return nil, errors.New("timeout must be greater than zero")
 	}
-	if concurrency <= 0 {
+	if options.Concurrency <= 0 {
 		return nil, errors.New("concurrency must be greater than zero")
 	}
-	if logger == nil {
+	if options.Retries < 0 {
+		return nil, errors.New("retries cannot be negative")
+	}
+	if options.PerHostInterval < 0 {
+		return nil, errors.New("per-host interval cannot be negative")
+	}
+	if options.MaxTotalJobs < 0 {
+		return nil, errors.New("max total jobs cannot be negative")
+	}
+	if options.Logger == nil {
 		return nil, errors.New("probe logger is required")
 	}
 
 	return &Scanner{
-		Ports:       ports,
-		Timeout:     timeout,
-		Concurrency: concurrency,
-		Logger:      logger,
+		Ports:           options.Ports,
+		Timeout:         options.Timeout,
+		Concurrency:     options.Concurrency,
+		Retries:         options.Retries,
+		PerHostInterval: options.PerHostInterval,
+		MaxTotalJobs:    options.MaxTotalJobs,
+		Logger:          options.Logger,
+		hostNextSlot:    make(map[string]time.Time),
 	}, nil
 }
 
@@ -60,6 +90,10 @@ func NewScanner(ports []int, timeout time.Duration, concurrency int, logger *Pro
 func (s *Scanner) ScanTargets(ctx context.Context, targets []string) ([]ScanResult, error) {
 	if len(targets) == 0 {
 		return nil, errors.New("at least one target is required")
+	}
+	totalJobs := len(targets) * len(s.Ports)
+	if s.MaxTotalJobs > 0 && totalJobs > s.MaxTotalJobs {
+		return nil, fmt.Errorf("requested %d scan jobs exceeds max-jobs limit %d", totalJobs, s.MaxTotalJobs)
 	}
 
 	jobs := make(chan scanJob)
@@ -125,18 +159,13 @@ func (s *Scanner) runWorker(ctx context.Context, jobs <-chan scanJob, results ch
 				return
 			}
 
-			address := net.JoinHostPort(job.target, strconv.Itoa(job.port))
-			conn, probeErr := net.DialTimeout("tcp", address, s.Timeout)
-			open := probeErr == nil
-			if conn != nil {
-				_ = conn.Close()
-			}
-
-			if logErr := s.Logger.LogProbe(job.target, job.port, open, probeErr); logErr != nil {
+			open, probeErr, attemptErr := s.probeWithRetry(ctx, job.target, job.port)
+			if attemptErr != nil {
 				select {
-				case errCh <- fmt.Errorf("failed to log probe for %s:%d: %w", job.target, job.port, logErr):
+				case errCh <- attemptErr:
 				default:
 				}
+				return
 			}
 
 			result := ScanResult{
@@ -154,5 +183,63 @@ func (s *Scanner) runWorker(ctx context.Context, jobs <-chan scanJob, results ch
 			case results <- result:
 			}
 		}
+	}
+}
+
+// probeWithRetry attempts one probe with optional retries and host pacing.
+func (s *Scanner) probeWithRetry(ctx context.Context, target string, port int) (bool, error, error) {
+	address := net.JoinHostPort(target, strconv.Itoa(port))
+	var probeErr error
+
+	for attempt := 0; attempt <= s.Retries; attempt++ {
+		if err := s.waitForHostSlot(ctx, target); err != nil {
+			return false, nil, err
+		}
+
+		conn, dialErr := net.DialTimeout("tcp", address, s.Timeout)
+		probeErr = dialErr
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if logErr := s.Logger.LogProbe(target, port, dialErr == nil, dialErr); logErr != nil {
+			return false, nil, fmt.Errorf("failed to log probe attempt %d for %s:%d: %w", attempt+1, target, port, logErr)
+		}
+		if dialErr == nil {
+			return true, nil, nil
+		}
+	}
+
+	return false, probeErr, nil
+}
+
+// waitForHostSlot enforces a minimum interval between probes per target host.
+func (s *Scanner) waitForHostSlot(ctx context.Context, target string) error {
+	if s.PerHostInterval == 0 {
+		return nil
+	}
+
+	now := time.Now()
+
+	s.hostRateMu.Lock()
+	slot := now
+	if next, ok := s.hostNextSlot[target]; ok && next.After(now) {
+		slot = next
+	}
+	s.hostNextSlot[target] = slot.Add(s.PerHostInterval)
+	s.hostRateMu.Unlock()
+
+	wait := time.Until(slot)
+	if wait <= 0 {
+		return nil
+	}
+
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }

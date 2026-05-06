@@ -36,9 +36,72 @@ go build ./cmd/sentinel
 ./sentinel -targets 127.0.0.1 -ports 22,80,443 -concurrency 32
 ```
 
-## Build Targets
+## Target Syntax
+
+Sentinel accepts mixed target expressions in a single `-targets` value:
+
+- Hostnames or IPs: `example.org,127.0.0.1`
+- IPv4 CIDR: `192.168.1.0/30`
+- IPv4 range (full): `10.0.0.10-10.0.0.25`
+- IPv4 range (shorthand end octet): `10.0.0.10-25`
+
+Example:
+
+```bash
+./sentinel -targets "127.0.0.1,192.168.1.0/30,10.0.0.10-15" -ports 22,80
+```
+
+## Output Modes
+
+Use `-output` to control scan result formatting:
+
+- `text` (default): human-readable lines
+- `json`: one JSON array
+- `jsonl`: one JSON object per line
+
+Example:
+
+```bash
+./sentinel -targets 127.0.0.1 -ports 22,80 -output json
+```
+
+## Scan Controls
+
+Sentinel exposes control flags for safe, predictable operation:
+
+- `-retries`: failed probe retry attempts (default `0`)
+- `-per-host-interval`: minimum delay between probes for one host (default `0`, disabled)
+- `-max-jobs`: maximum `targets x ports` jobs; `0` means unlimited
+
+Example:
+
+```bash
+./sentinel \
+  -targets "10.0.0.10-15" \
+  -ports "22,80,443" \
+  -retries 1 \
+  -per-host-interval 50ms \
+  -max-jobs 200
+```
+
+## Build Targets and Release Packaging
 
 ```bash
 make build-linux
 make build-windows
+make release VERSION=1.0.0
+```
+
+`make release VERSION=<tag>` writes versioned artifacts under `./dist/v<tag>/`:
+
+- `sentinel-v<tag>-linux-amd64`
+- `sentinel-v<tag>-windows-amd64.exe`
+- `SHA256SUMS`
+
+## Testing
+
+Run unit and integration tests:
+
+```bash
+go test ./...
 ```

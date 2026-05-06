@@ -57,3 +57,12 @@ jobs:
 
       - name: Build Windows binary
         run: make build-windows
+
+      - name: Build release layout and checksums
+        run: make release VERSION=ci
+
+      - name: Verify release checksum manifest
+        run: |
+          test -f ./dist/vci/SHA256SUMS
+          rg "sentinel-vci-linux-amd64" ./dist/vci/SHA256SUMS
+          rg "sentinel-vci-windows-amd64.exe" ./dist/vci/SHA256SUMS
