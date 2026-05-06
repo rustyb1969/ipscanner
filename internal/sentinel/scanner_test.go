@@ -5,59 +5,121 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
 
 // TestNewScannerValidation verifies constructor input validation.
 func TestNewScannerValidation(t *testing.T) {
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("failed to get cwd: %v", err)
-	}
-
-	tmpDir := t.TempDir()
-	relativeTmp, err := filepath.Rel(cwd, tmpDir)
-	if err != nil {
-		t.Fatalf("failed to compute relative temp dir: %v", err)
-	}
-
-	logger, err := NewProbeLogger(filepath.Join(relativeTmp, "scan.log"))
-	if err != nil {
-		t.Fatalf("failed to create logger: %v", err)
-	}
+	logger, _ := newTestLoggerWithPath(t)
 	defer func() {
 		_ = logger.Close()
 	}()
 
-	if _, err := NewScanner(nil, time.Second, 1, logger); err == nil {
+	if _, err := NewScanner(ScannerOptions{
+		Timeout:     time.Second,
+		Concurrency: 1,
+		Logger:      logger,
+	}); err == nil {
 		t.Fatal("expected error when no ports are provided")
 	}
-	if _, err := NewScanner([]int{80}, 0, 1, logger); err == nil {
+	if _, err := NewScanner(ScannerOptions{
+		Ports:       []int{80},
+		Timeout:     0,
+		Concurrency: 1,
+		Logger:      logger,
+	}); err == nil {
 		t.Fatal("expected error when timeout is zero")
 	}
-	if _, err := NewScanner([]int{80}, time.Second, 0, logger); err == nil {
+	if _, err := NewScanner(ScannerOptions{
+		Ports:       []int{80},
+		Timeout:     time.Second,
+		Concurrency: 0,
+		Logger:      logger,
+	}); err == nil {
 		t.Fatal("expected error when concurrency is zero")
 	}
-	if _, err := NewScanner([]int{80}, time.Second, 1, nil); err == nil {
+	if _, err := NewScanner(ScannerOptions{
+		Ports:       []int{80},
+		Timeout:     time.Second,
+		Concurrency: 1,
+		Retries:     -1,
+		Logger:      logger,
+	}); err == nil {
+		t.Fatal("expected error when retries is negative")
+	}
+	if _, err := NewScanner(ScannerOptions{
+		Ports:           []int{80},
+		Timeout:         time.Second,
+		Concurrency:     1,
+		PerHostInterval: -1,
+		Logger:          logger,
+	}); err == nil {
+		t.Fatal("expected error when per-host interval is negative")
+	}
+	if _, err := NewScanner(ScannerOptions{
+		Ports:       []int{80},
+		Timeout:     time.Second,
+		Concurrency: 1,
+		MaxTotalJobs: -1,
+		Logger:      logger,
+	}); err == nil {
+		t.Fatal("expected error when max total jobs is negative")
+	}
+	if _, err := NewScanner(ScannerOptions{
+		Ports:       []int{80},
+		Timeout:     time.Second,
+		Concurrency: 1,
+		Logger:      nil,
+	}); err == nil {
 		t.Fatal("expected error when logger is nil")
 	}
 }
 
 // TestScanTargetsValidation verifies scan input validation for empty target sets.
 func TestScanTargetsValidation(t *testing.T) {
-	logger := newTestLogger(t)
+	logger, _ := newTestLoggerWithPath(t)
 	defer func() {
 		_ = logger.Close()
 	}()
 
-	scanner, err := NewScanner([]int{80}, time.Second, 2, logger)
+	scanner, err := NewScanner(ScannerOptions{
+		Ports:       []int{80},
+		Timeout:     time.Second,
+		Concurrency: 2,
+		Logger:      logger,
+	})
 	if err != nil {
 		t.Fatalf("failed to create scanner: %v", err)
 	}
 
 	if _, err := scanner.ScanTargets(context.Background(), nil); err == nil {
 		t.Fatal("expected error for empty targets")
+	}
+}
+
+// TestScanTargetsMaxJobsValidation verifies scan limits reject oversized plans.
+func TestScanTargetsMaxJobsValidation(t *testing.T) {
+	logger, _ := newTestLoggerWithPath(t)
+	defer func() {
+		_ = logger.Close()
+	}()
+
+	scanner, err := NewScanner(ScannerOptions{
+		Ports:       []int{22, 80},
+		Timeout:     time.Second,
+		Concurrency: 2,
+		MaxTotalJobs: 1,
+		Logger:      logger,
+	})
+	if err != nil {
+		t.Fatalf("failed to create scanner: %v", err)
+	}
+
+	_, err = scanner.ScanTargets(context.Background(), []string{"127.0.0.1"})
+	if err == nil || !strings.Contains(err.Error(), "exceeds max-jobs limit") {
+		t.Fatalf("expected max-jobs validation error, got %v", err)
 	}
 }
 
@@ -69,12 +131,17 @@ func TestScanTargetsOpenAndClosedPorts(t *testing.T) {
 	}()
 
 	closedPort := reserveAndClosePort(t)
-	logger := newTestLogger(t)
+	logger, _ := newTestLoggerWithPath(t)
 	defer func() {
 		_ = logger.Close()
 	}()
 
-	scanner, err := NewScanner([]int{closedPort, openPort}, 500*time.Millisecond, 4, logger)
+	scanner, err := NewScanner(ScannerOptions{
+		Ports:       []int{closedPort, openPort},
+		Timeout:     500 * time.Millisecond,
+		Concurrency: 4,
+		Logger:      logger,
+	})
 	if err != nil {
 		t.Fatalf("failed to create scanner: %v", err)
 	}
@@ -116,8 +183,79 @@ func TestScanTargetsOpenAndClosedPorts(t *testing.T) {
 	}
 }
 
-// newTestLogger creates a probe logger using a temporary relative path.
-func newTestLogger(t *testing.T) *ProbeLogger {
+// TestScanTargetsRetriesLogEveryAttempt verifies retries generate separate probe logs.
+func TestScanTargetsRetriesLogEveryAttempt(t *testing.T) {
+	closedPort := reserveAndClosePort(t)
+	logger, absoluteLogPath := newTestLoggerWithPath(t)
+	defer func() {
+		_ = logger.Close()
+	}()
+
+	scanner, err := NewScanner(ScannerOptions{
+		Ports:       []int{closedPort},
+		Timeout:     100 * time.Millisecond,
+		Concurrency: 1,
+		Retries:     2,
+		Logger:      logger,
+	})
+	if err != nil {
+		t.Fatalf("failed to create scanner: %v", err)
+	}
+
+	results, err := scanner.ScanTargets(context.Background(), []string{"127.0.0.1"})
+	if err != nil {
+		t.Fatalf("scan returned error: %v", err)
+	}
+	if len(results) != 1 || results[0].Open {
+		t.Fatalf("expected one closed result, got %+v", results)
+	}
+
+	if err := logger.Close(); err != nil {
+		t.Fatalf("failed to close logger: %v", err)
+	}
+	data, err := os.ReadFile(absoluteLogPath)
+	if err != nil {
+		t.Fatalf("failed to read scanner log output: %v", err)
+	}
+	logLines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(logLines) != 3 {
+		t.Fatalf("expected 3 log lines for 1 initial try + 2 retries, got %d", len(logLines))
+	}
+}
+
+// TestScanTargetsPerHostInterval verifies host-level pacing throttles back-to-back probes.
+func TestScanTargetsPerHostInterval(t *testing.T) {
+	closedPortA := reserveAndClosePort(t)
+	closedPortB := reserveAndClosePort(t)
+	logger, _ := newTestLoggerWithPath(t)
+	defer func() {
+		_ = logger.Close()
+	}()
+
+	scanner, err := NewScanner(ScannerOptions{
+		Ports:           []int{closedPortA, closedPortB},
+		Timeout:         50 * time.Millisecond,
+		Concurrency:     2,
+		PerHostInterval: 120 * time.Millisecond,
+		Logger:          logger,
+	})
+	if err != nil {
+		t.Fatalf("failed to create scanner: %v", err)
+	}
+
+	start := time.Now()
+	_, err = scanner.ScanTargets(context.Background(), []string{"127.0.0.1"})
+	if err != nil {
+		t.Fatalf("scan returned error: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed < 100*time.Millisecond {
+		t.Fatalf("expected host pacing delay to apply; elapsed=%v", elapsed)
+	}
+}
+
+// newTestLoggerWithPath creates a probe logger and returns its absolute file path.
+func newTestLoggerWithPath(t *testing.T) (*ProbeLogger, string) {
 	t.Helper()
 
 	cwd, err := os.Getwd()
@@ -131,12 +269,13 @@ func newTestLogger(t *testing.T) *ProbeLogger {
 		t.Fatalf("failed to compute relative temp dir: %v", err)
 	}
 
-	logger, err := NewProbeLogger(filepath.Join(relativeTmp, "data", "logs", "sentinel.log"))
+	relativeLogPath := filepath.Join(relativeTmp, "data", "logs", "sentinel.log")
+	logger, err := NewProbeLogger(relativeLogPath)
 	if err != nil {
 		t.Fatalf("failed to create probe logger: %v", err)
 	}
 
-	return logger
+	return logger, filepath.Join(cwd, relativeLogPath)
 }
 
 // startTestListener opens a loopback listener and returns its port.
