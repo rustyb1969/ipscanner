@@ -1,0 +1,59 @@
+name: sentinel-ci
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: Format, vet, and test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify gofmt
+        run: |
+          UNFORMATTED="$(gofmt -l ./cmd ./internal)"
+          if [ -n "${UNFORMATTED}" ]; then
+            echo "These files need gofmt:"
+            echo "${UNFORMATTED}"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run tests
+        run: go test ./...
+
+  cross-build:
+    name: Cross-compile binaries
+    runs-on: ubuntu-latest
+    needs: quality
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build Linux binary
+        run: make build-linux
+
+      - name: Build Windows binary
+        run: make build-windows
